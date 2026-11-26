@@ -10,8 +10,8 @@ import pandas as pd
 from scipy import stats
 
 from .config import (
-    COOL_NIGHT_CLASSES, DRYNESS_CLASSES, GST_CLASSES, HUGLIN_CLASSES, SEASONS,
-    WINKLER_CLASSES, Seasons,
+    COOL_NIGHT_CLASSES, DRYNESS_CLASSES, GST_CLASSES, HUGLIN_CLASSES, MONTHS_ES, SEASONS,
+    UTAH_WEIGHTS, WINKLER_CLASSES, Seasons,
 )
 
 
@@ -20,6 +20,8 @@ class Settings:
     base_temp: float = 10.0
     frost_temp: float = 0.0
     heat_temp: float = 35.0
+    winter_temp: float = -15.0     # frío invernal severo (daño en yemas latentes)
+    budbreak_gdd: float = 60.0     # GDD base 10 °C acumulados desde el inicio del año vitícola
     min_coverage: float = 0.95
     harvest_months: tuple = field(default_factory=tuple)  # vacío → por defecto del hemisferio
 
@@ -50,6 +52,56 @@ def window_dates(year: int, months, hemisphere: str) -> pd.DatetimeIndex:
         start = pd.Timestamp(cal_year, m, 1)
         parts.append(pd.date_range(start, start + pd.offsets.MonthEnd(0), freq="D"))
     return parts[0].append(parts[1:]).sort_values() if parts else pd.DatetimeIndex([])
+
+
+def dormancy_dates(year: int, hemisphere: str) -> pd.DatetimeIndex:
+    """Reposo invernal que precede a la vendimia `year` (N: 1 nov año−1 – 31 mar; S: 1 may – 30 sep año−1)."""
+    if hemisphere == "S":
+        return pd.date_range(f"{year - 1}-05-01", f"{year - 1}-09-30", freq="D")
+    return pd.date_range(f"{year - 1}-11-01", f"{year}-03-31", freq="D")
+
+
+def campaign_dates(year: int, hemisphere: str) -> pd.DatetimeIndex:
+    """Los 12 meses de la campaña (N: año natural; S: 1 jul año−1 – 30 jun)."""
+    if hemisphere == "S":
+        return pd.date_range(f"{year - 1}-07-01", f"{year}-06-30", freq="D")
+    return pd.date_range(f"{year}-01-01", f"{year}-12-31", freq="D")
+
+
+def hourly_temps(tmin, tmax) -> np.ndarray:
+    """Curva horaria sinusoidal a partir de Tmín/Tmáx diarias (mínimo a las 3 h, máximo a las 15 h).
+
+    Devuelve una matriz (días × 24). Aproximación estándar cuando no hay datos horarios.
+    """
+    tmin, tmax = np.asarray(tmin, float), np.asarray(tmax, float)
+    h = np.arange(24)
+    shape = np.sin(np.pi * (h - 9) / 12)  # −1 a las 3 h, +1 a las 15 h
+    return ((tmax + tmin) / 2)[:, None] + ((tmax - tmin) / 2)[:, None] * shape[None, :]
+
+
+def chill_hours(tmin, tmax) -> float:
+    """Horas de frío (0–7,2 °C, Weinberger) estimadas a partir de Tmín/Tmáx diarias."""
+    t = hourly_temps(tmin, tmax)
+    return float(((t >= 0) & (t <= 7.2)).sum())
+
+
+def utah_units(tmin, tmax) -> float:
+    """Unidades de frío del modelo Utah (Richardson et al., 1974), estimadas a partir de Tmín/Tmáx."""
+    t = hourly_temps(tmin, tmax)
+    out = np.zeros_like(t)
+    assigned = np.zeros(t.shape, bool)
+    for upper, w in UTAH_WEIGHTS:
+        sel = ~assigned if upper is None else (~assigned & (t <= upper))
+        out[sel] = w
+        assigned |= sel
+    return float(out.sum())
+
+
+def estimate_budbreak(t2m: pd.Series, threshold: float, base: float = 10.0):
+    """Primera fecha en que los GDD (base 10 °C) acumulados alcanzan `threshold`. NaT si no se alcanza."""
+    cum = (t2m - base).clip(lower=0).cumsum()
+    hit = cum[cum >= threshold]
+    return hit.index.min() if len(hit) else pd.NaT
 
 
 def huglin_k(lat: float) -> float:
@@ -148,7 +200,6 @@ def _doy_label(doy: float) -> str:
     if pd.isna(doy):
         return "—"
     d = pd.Timestamp(2001, 1, 1) + pd.Timedelta(days=int(round(doy)) - 1)
-    from .config import MONTHS_ES
     return f"{d.day} {MONTHS_ES[d.month - 1]}"
 
 
@@ -168,9 +219,10 @@ def campaign_indices(daily: pd.DataFrame, lat: float, s: Settings) -> pd.DataFra
         cn, n_cn = win((se.cool_night,))
         bb, n_bb = win(se.budbreak)
         hv, n_hv = win(harvest)
-        full_dates = window_dates(year, (7, 8, 9, 10, 11, 12, 1, 2, 3, 4, 5, 6), hemisphere) if hemisphere == "S" \
-            else pd.date_range(f"{year}-01-01", f"{year}-12-31")
-        full = part.reindex(full_dates)
+        full = part.reindex(campaign_dates(year, hemisphere))
+        # El reposo empieza antes que la campaña: se toma de la serie completa, no del grupo.
+        dz_dates = dormancy_dates(year, hemisphere)
+        dz = daily.reindex(dz_dates)
 
         cov_g = _cov(g["T2M"], n_g)
         ok_g = cov_g >= s.min_coverage
@@ -204,6 +256,23 @@ def campaign_indices(daily: pd.DataFrame, lat: float, s: Settings) -> pd.DataFra
         else:
             frost_free = np.nan
 
+        # Brotación estimada por GDD y heladas posteriores (independiente de la latitud).
+        spring = full[full.index.month.isin(se.spring)]
+        ok_spring = _cov(spring["T2M"], len(spring)) >= s.min_coverage and \
+            _cov(spring["T2M_MIN"], len(spring)) >= s.min_coverage
+        bud = estimate_budbreak(spring["T2M"], s.budbreak_gdd) if ok_spring else pd.NaT
+        if pd.notna(bud):
+            after = spring.loc[bud:, "T2M_MIN"]
+            frost_after_bud = int((after <= s.frost_temp).sum())
+            tmin_after_bud = after.min()
+        else:
+            frost_after_bud = tmin_after_bud = np.nan
+
+        # Reposo invernal.
+        ok_dz = all(_cov(dz[c], len(dz_dates)) >= s.min_coverage for c in ("T2M_MAX", "T2M_MIN"))
+        ok_dz_p = _cov(dz["PRECTOTCORR"], len(dz_dates)) >= s.min_coverage
+        dzv = dz.dropna(subset=["T2M_MAX", "T2M_MIN"])
+
         rows.append({
             "Campaña": int(year),
             "Cobertura temporada (%)": round(100 * cov_g, 1),
@@ -233,9 +302,29 @@ def campaign_indices(daily: pd.DataFrame, lat: float, s: Settings) -> pd.DataFra
             "Días favorables a mildiu (proxy)": int(((g["T2M_MIN"] >= 10) & (g["PRECTOTCORR"] >= 10)).sum()) if ok_g and ok_pg else np.nan,
             "Tmin absoluta campaña (°C)": full["T2M_MIN"].min() if ok_full_t else np.nan,
             "Tmax absoluta campaña (°C)": full["T2M_MAX"].max() if ok_full_t else np.nan,
+            # --- heladas ligadas a la fenología estimada
+            "Brotación estimada": bud,
+            "Brotación estimada (día del año)": bud.day_of_year if pd.notna(bud) else np.nan,
+            "Heladas tras brotación (días)": frost_after_bud,
+            "Tmín mínima tras brotación (°C)": tmin_after_bud,
+            "Heladas en vendimia (días)": int((hv["T2M_MIN"] <= s.frost_temp).sum()) if ok_hv else np.nan,
+            # --- reposo invernal (precede a la vendimia de esta campaña)
+            "Tmáx media reposo (°C)": dz["T2M_MAX"].mean() if ok_dz else np.nan,
+            "Tmín media reposo (°C)": dz["T2M_MIN"].mean() if ok_dz else np.nan,
+            "Tmín absoluta reposo (°C)": dz["T2M_MIN"].min() if ok_dz else np.nan,
+            "Días de helada en reposo": int((dz["T2M_MIN"] <= s.frost_temp).sum()) if ok_dz else np.nan,
+            "Días de frío severo en reposo": int((dz["T2M_MIN"] <= s.winter_temp).sum()) if ok_dz else np.nan,
+            "Horas de frío (0–7,2 °C)": chill_hours(dzv["T2M_MIN"], dzv["T2M_MAX"]) if ok_dz else np.nan,
+            "Unidades de frío Utah": utah_units(dzv["T2M_MIN"], dzv["T2M_MAX"]) if ok_dz else np.nan,
+            "Precipitación reposo (mm)": dz["PRECTOTCORR"].sum() if ok_dz_p else np.nan,
         })
     return pd.DataFrame(rows)
 
+
+DORMANCY_INDICES = [
+    "Tmáx media reposo (°C)", "Tmín media reposo (°C)", "Tmín absoluta reposo (°C)", "Días de helada en reposo",
+    "Días de frío severo en reposo", "Horas de frío (0–7,2 °C)", "Unidades de frío Utah", "Precipitación reposo (mm)",
+]
 
 NUMERIC_INDICES = [
     "GDD Winkler (°C·día)", "Índice de Huglin", "GST (°C)", "BEDD (°C·día)",
@@ -244,6 +333,8 @@ NUMERIC_INDICES = [
     "Periodo libre de heladas (días)", "Heladas en brotación (días)", "Días de calor en temporada",
     "Lluvia en vendimia (mm)", "Días de lluvia en vendimia (≥1 mm)", "Amplitud térmica en vendimia (°C)",
     "Días favorables a mildiu (proxy)", "Tmin absoluta campaña (°C)", "Tmax absoluta campaña (°C)",
+    "Brotación estimada (día del año)", "Heladas tras brotación (días)", "Tmín mínima tras brotación (°C)",
+    "Heladas en vendimia (días)", *DORMANCY_INDICES,
 ]
 
 
@@ -334,10 +425,80 @@ def cumulative_gdd(daily: pd.DataFrame, lat: float) -> pd.DataFrame:
     return pd.concat(out, ignore_index=True) if out else pd.DataFrame()
 
 
+def monthly_by_campaign(monthly: pd.DataFrame, lat: float, column: str, years=None) -> pd.DataFrame:
+    """Tabla campaña × mes (en el orden de la campaña) de una variable mensual, con media anual."""
+    hemisphere = "N" if lat >= 0 else "S"
+    se = SEASONS[hemisphere]
+    m = pd.DataFrame({"v": monthly[column].to_numpy(), "Campaña": season_year(monthly.index, hemisphere),
+                      "Mes": monthly.index.month})
+    pivot = m.pivot_table(index="Campaña", columns="Mes", values="v", dropna=False).reindex(columns=list(se.month_order))
+    if years is not None:
+        pivot = pivot.loc[years[0]:years[1]]
+    pivot["Media anual"] = pivot.mean(axis=1).where(pivot.notna().all(axis=1))
+    pivot.columns = [MONTHS_ES[c - 1] if isinstance(c, (int, np.integer)) else c for c in pivot.columns]
+    return pivot
+
+
+def daily_climatology(daily: pd.DataFrame, columns, years=None, window: int = 31) -> pd.DataFrame:
+    """Media por día del año (suavizada con ventana circular centrada) de las columnas pedidas."""
+    d = daily if years is None else daily[daily["Campaña"].between(*years)]
+    clim = d.groupby(d.index.day_of_year)[list(columns)].mean().reindex(range(1, 367))
+    clim = clim.interpolate(limit_direction="both")
+    pad = window // 2
+    ext = pd.concat([clim.iloc[-pad:], clim, clim.iloc[:pad]])
+    return ext.rolling(window, center=True, min_periods=1).mean().iloc[pad:-pad]
+
+
+RISK_LEVELS = [(0.5, "50 % · 1 de cada 2 años"), (0.2, "20 % · 1 de cada 5 años"), (0.1, "10 % · 1 de cada 10 años")]
+
+
+def frost_risk_curve(annual: pd.DataFrame, lat: float) -> pd.DataFrame:
+    """Probabilidad empírica, para cada fecha, de que aún quede una helada primaveral (o ya haya llegado la
+    otoñal) y de que la brotación estimada ya se haya producido. Solo campañas con datos de temperatura completos."""
+    se = SEASONS["N" if lat >= 0 else "S"]
+    valid = annual[annual["Tmin absoluta campaña (°C)"].notna()]
+    ref = pd.date_range("2001-01-01", "2001-12-31", freq="D")
+    if valid.empty:
+        return pd.DataFrame(index=ref)
+    doy = ref.day_of_year.to_numpy()
+    ls = pd.to_datetime(valid["Última helada primaveral"]).dt.day_of_year.to_numpy(float)
+    fa = pd.to_datetime(valid["Primera helada otoñal"]).dt.day_of_year.to_numpy(float)
+    bb = valid["Brotación estimada (día del año)"].dropna().to_numpy(float)
+    spring = ref.month.isin(se.spring)
+    autumn = ref.month.isin(se.autumn)
+    with np.errstate(invalid="ignore"):
+        p_spring = np.array([np.mean(np.nan_to_num(ls, nan=-1) >= d) for d in doy])
+        p_autumn = np.array([np.mean(np.nan_to_num(fa, nan=999) <= d) for d in doy])
+        p_bud = np.array([np.mean(bb <= d) if len(bb) else np.nan for d in doy])
+    return pd.DataFrame({
+        "Helada posterior (%)": np.where(spring, 100 * p_spring, np.nan),
+        "Helada otoñal ya ocurrida (%)": np.where(autumn, 100 * p_autumn, np.nan),
+        "Brotación ya ocurrida (%)": np.where(spring, 100 * p_bud, np.nan),
+        "Campañas": len(valid),
+    }, index=ref)
+
+
+def frost_risk_dates(curve: pd.DataFrame) -> pd.DataFrame:
+    """Fechas de riesgo: desde cuándo la probabilidad de una helada primaveral posterior baja de p, y hasta cuándo
+    la de una helada otoñal se mantiene por debajo de p."""
+    rows = []
+    for p, label in RISK_LEVELS:
+        sp = curve["Helada posterior (%)"].dropna() if "Helada posterior (%)" in curve else pd.Series(dtype=float)
+        au = curve["Helada otoñal ya ocurrida (%)"].dropna() if "Helada otoñal ya ocurrida (%)" in curve else pd.Series(dtype=float)
+        safe = sp[sp <= 100 * p].index.min() if len(sp) else pd.NaT
+        limit = au[au <= 100 * p].index.max() if len(au) else pd.NaT
+        rows.append({"Riesgo": label,
+                     "Sin heladas primaverales a partir del": _doy_label(safe.day_of_year) if pd.notna(safe) else "—",
+                     "Sin heladas otoñales hasta el": _doy_label(limit.day_of_year) if pd.notna(limit) else "—"})
+    return pd.DataFrame(rows)
+
+
 def frost_doy_summary(annual: pd.DataFrame) -> dict:
     ls = pd.to_datetime(annual["Última helada primaveral"]).dropna()
     fa = pd.to_datetime(annual["Primera helada otoñal"]).dropna()
+    bb = annual["Brotación estimada (día del año)"].dropna()
     return {
+        "Brotación estimada (mediana)": _doy_label(bb.median()) if len(bb) else "—",
         "Última helada primaveral (mediana)": _doy_label(ls.dt.day_of_year.median()) if len(ls) else "—",
         "Última helada primaveral (más tardía)": _doy_label(ls.dt.day_of_year.max()) if len(ls) else "—",
         "Primera helada otoñal (mediana)": _doy_label(fa.dt.day_of_year.median()) if len(fa) else "—",

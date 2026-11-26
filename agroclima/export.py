@@ -17,6 +17,15 @@ METHODS = [
     ("Índice de sequía", "Balance hídrico de Riou (W0 = 200 mm, coeficientes k = 0,1/0,3/0,5); ET0 FAO-56 Penman-Monteith."),
     ("ET0", "FAO-56 Penman-Monteith diaria con T, punto de rocío, viento a 2 m, radiación y altitud; respaldo Hargreaves-Samani."),
     ("Mildiu (proxy)", "Días en temporada con Tmín ≥ 10 °C y lluvia ≥ 10 mm (variante diaria de la regla 3-10). No es un modelo epidemiológico."),
+    ("Reposo invernal", "N: 1 nov – 31 mar previos a la vendimia; S: 1 may – 30 sep. Se asigna a la campaña de la vendimia "
+                        "siguiente. Incluye Tmáx/Tmín medias, Tmín absoluta, días de helada y de frío severo, y lluvia."),
+    ("Horas y unidades de frío", "Curva horaria sinusoidal estimada desde Tmín/Tmáx diarias (mín. 3 h, máx. 15 h). Horas de "
+                                 "frío: horas entre 0 y 7,2 °C. Unidades Utah: Richardson et al. (1974)."),
+    ("Brotación estimada", "Primer día en que los GDD base 10 °C acumulados desde el 1 ene (S: 1 jul) alcanzan el umbral "
+                           "configurado. Aproximación sin calibrar por variedad."),
+    ("Heladas tras brotación", "Días con Tmín ≤ umbral de helada desde la brotación estimada hasta el 30 jun (S: 31 dic)."),
+    ("Riesgo de helada", "Probabilidad empírica, entre campañas válidas, de que haya una helada primaveral posterior a cada "
+                         "fecha (o de que la otoñal ya haya llegado)."),
     ("Cobertura", "Los agregados de una ventana se publican solo si hay al menos la cobertura mínima de días válidos."),
     ("Tendencias", "Pendiente MCO y de Sen por década; significación por Mann-Kendall (sin corrección de autocorrelación)."),
     ("Advertencia", "Datos de reanálisis en rejilla: no sustituyen a una estación local. Validar antes de decisiones de inversión."),
@@ -37,7 +46,8 @@ def _format(writer):
             sheet.column_dimensions[cells[0].column_letter].width = min(max(width, 12), 60)
 
 
-def excel_report(site: dict, settings_rows: list, annual, trends, monthly, norms, daily) -> bytes:
+def excel_report(site: dict, settings_rows: list, annual, trends, monthly, norms, daily,
+                 by_campaign: dict | None = None) -> bytes:
     out = io.BytesIO()
     info = pd.DataFrame(
         [("Finca", site["name"]), ("Latitud", site["lat"]), ("Longitud", site["lon"]),
@@ -46,8 +56,9 @@ def excel_report(site: dict, settings_rows: list, annual, trends, monthly, norms
         + settings_rows + METHODS,
         columns=["Campo", "Valor"])
     ann = annual.copy()
-    for c in ["Última helada primaveral", "Primera helada otoñal"]:
-        ann[c] = pd.to_datetime(ann[c]).dt.date
+    for c in ["Última helada primaveral", "Primera helada otoñal", "Brotación estimada"]:
+        if c in ann:
+            ann[c] = pd.to_datetime(ann[c]).dt.date
     daily_out = daily.drop(columns=["Mes"]).rename(columns=LABELS).reset_index()
     with pd.ExcelWriter(out, engine="openpyxl") as writer:
         info.to_excel(writer, sheet_name="Información", index=False)
@@ -55,6 +66,8 @@ def excel_report(site: dict, settings_rows: list, annual, trends, monthly, norms
         trends.round(4).to_excel(writer, sheet_name="Tendencias", index=False)
         norms.round(2).reset_index().to_excel(writer, sheet_name="Normales mensuales", index=False)
         monthly.round(2).reset_index().to_excel(writer, sheet_name="Serie mensual", index=False)
+        for sheet, table in (by_campaign or {}).items():
+            table.round(1).reset_index().to_excel(writer, sheet_name=sheet[:31], index=False)
         daily_out.round(3).to_excel(writer, sheet_name="Datos diarios", index=False)
         _format(writer)
     return out.getvalue()

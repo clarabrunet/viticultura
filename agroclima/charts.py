@@ -172,6 +172,50 @@ def frost_dots(annual: pd.DataFrame) -> go.Figure:
     return style(fig, height=max(360, 16 * len(annual) + 120), title="Fechas de helada (Tmin ≤ umbral)", unified=False)
 
 
+def temperature_year(daily: pd.DataFrame, dates: pd.DatetimeIndex, clim: pd.DataFrame, campaign: int,
+                     frost_temp: float, heat_temp: float) -> go.Figure:
+    """Tmáx y Tmín diarias de una campaña (12 meses) frente a la normal diaria del periodo."""
+    d = daily.reindex(dates)
+    doy = dates.day_of_year
+    fig = go.Figure()
+    for col, color, name in [("T2M_MAX", TMAX, "T máx"), ("T2M_MIN", TMIN, "T mín")]:
+        fig.add_trace(go.Scatter(x=dates, y=clim.loc[doy, col].to_numpy(), name=f"{name} normal",
+                                 line=dict(color=color, width=1.5, dash="dot"),
+                                 hovertemplate=f"{name} normal: %{{y:.1f}} °C<extra></extra>"))
+        fig.add_trace(go.Scatter(x=dates, y=d[col], name=f"{name} {campaign}", line=dict(color=color, width=1.6),
+                                 hovertemplate=f"{name}: %{{y:.1f}} °C<extra></extra>"))
+    frosts = d[d["T2M_MIN"] <= frost_temp]
+    if len(frosts):
+        fig.add_trace(go.Scatter(x=frosts.index, y=frosts["T2M_MIN"], mode="markers", name=f"Helada (≤ {frost_temp:g} °C)",
+                                 marker=dict(size=7, color=BRAND["indigo_deep"], symbol="diamond",
+                                             line=dict(color="#fff", width=1)),
+                                 hovertemplate="Helada: %{y:.1f} °C<extra></extra>"))
+    fig.add_hline(y=frost_temp, line=dict(color=TMIN, width=1, dash="dash"))
+    fig.add_hline(y=heat_temp, line=dict(color=TMAX, width=1, dash="dash"))
+    spanish_month_axis(fig, dates.min(), dates.max())
+    fig.update_yaxes(title="°C")
+    return style(fig, height=460, title=f"Temperaturas diarias · campaña {campaign}")
+
+
+def frost_risk_chart(curve: pd.DataFrame) -> go.Figure:
+    """Curvas de probabilidad: helada primaveral posterior, brotación ya ocurrida y helada otoñal ya ocurrida."""
+    fig = go.Figure()
+    series = [("Brotación ya ocurrida (%)", BRAND["s2"], "dot", "Brotación estimada ya ocurrida"),
+              ("Helada posterior (%)", TMIN, "solid", "Aún puede helar (helada primaveral posterior)"),
+              ("Helada otoñal ya ocurrida (%)", TMAX, "solid", "Ya ha llegado la primera helada otoñal")]
+    for col, color, dash, name in series:
+        if col in curve and curve[col].notna().any():
+            fig.add_trace(go.Scatter(x=curve.index, y=curve[col], name=name, line=dict(color=color, width=2.2, dash=dash),
+                                     hovertemplate="%{y:.0f} %<extra>" + name + "</extra>"))
+    for p in (10, 20, 50):
+        fig.add_hline(y=p, line=dict(color=BRAND["line"], width=1), annotation_text=f"{p} %",
+                      annotation_position="right", annotation_font=dict(color=BRAND["muted"], size=10))
+    spanish_month_axis(fig, "2001-01-01", "2001-12-31", range=["2001-01-01", "2001-12-31"])
+    fig.update_yaxes(title="% de campañas", range=[0, 102])
+    n = int(curve["Campañas"].iloc[0]) if "Campañas" in curve and len(curve) else 0
+    return style(fig, height=420, title=f"Riesgo de helada según la fecha ({n} campañas)")
+
+
 def small_bars(df: pd.DataFrame, col: str, unit: str) -> go.Figure:
     d = df[["Campaña", col]].dropna()
     fig = go.Figure(go.Bar(x=d["Campaña"], y=d[col], marker_color=BRAND["s1"], marker_line_width=0,

@@ -68,13 +68,24 @@ def cached_fetch(lat, lon, start, end):
     return fetch_power(lat, lon, start, end)
 
 
+TEMP_TABLES = {"Tmáx media mensual": "T máx media (°C)", "Tmín media mensual": "T mín media (°C)",
+               "T media mensual": "T media (°C)"}
+
+
 @st.cache_data(show_spinner=False)
-def compute(raw, lat, elevation, base, frost, heat, cov, harvest):
-    s = ix.Settings(base_temp=base, frost_temp=frost, heat_temp=heat, min_coverage=cov, harvest_months=harvest)
+def compute(raw, lat, elevation, base, frost, heat, winter, bud_gdd, cov, harvest, years):
+    s = ix.Settings(base_temp=base, frost_temp=frost, heat_temp=heat, winter_temp=winter, budbreak_gdd=bud_gdd,
+                    min_coverage=cov, harvest_months=harvest)
     daily = ix.enrich_daily(raw, lat, elevation, s)
     annual = ix.campaign_indices(daily, lat, s)
+    annual = annual[annual["Campaña"].between(*years)].reset_index(drop=True)
     monthly = ix.monthly_table(daily, cov)
-    return daily, annual, monthly, ix.normals(monthly), ix.trends(annual), ix.cumulative_gdd(daily, lat)
+    in_period = pd.Index(ix.season_year(monthly.index, "N" if lat >= 0 else "S")).to_series().between(*years).to_numpy()
+    norms = ix.normals(monthly[in_period])
+    clim = ix.daily_climatology(daily, ["T2M_MAX", "T2M_MIN"], years)
+    by_campaign = {k: ix.monthly_by_campaign(monthly, lat, v, years) for k, v in TEMP_TABLES.items()}
+    return (daily, annual, monthly, norms, ix.trends(annual), ix.cumulative_gdd(daily, lat), clim, by_campaign,
+            ix.frost_risk_curve(annual, lat))
 
 
 # ------------------------------------------------------------------ estado
@@ -107,6 +118,11 @@ with st.sidebar:
         frost = st.number_input("Umbral de helada (Tmín, °C)", -5.0, 3.0, 0.0, 0.5,
                                 help="Tmín de rejilla a 2 m. En fondos de valle la helada real suele ser más intensa; prueba +1 o +2 °C para ser conservador.")
         heat = st.number_input("Umbral de calor (Tmáx, °C)", 30.0, 42.0, 35.0, 0.5)
+        winter = st.number_input("Umbral de frío invernal severo (Tmín, °C)", -30.0, -5.0, -15.0, 0.5,
+                                 help="Por debajo de −15 °C aproximadamente pueden dañarse las yemas latentes de variedades sensibles.")
+        bud_gdd = st.number_input("GDD para brotación estimada (base 10 °C)", 20.0, 200.0, 60.0, 5.0,
+                                  help="Grados-día acumulados desde el 1 ene (hemisferio sur: 1 jul) para estimar la brotación. "
+                                       "Ajustar con la fecha real observada en la finca.")
         hem = "N" if st.session_state.lat >= 0 else "S"
         harvest = st.multiselect("Meses de vendimia", list(range(1, 13)), default=list(SEASONS[hem].harvest),
                                  format_func=lambda m: MONTHS_ES[m - 1], key=f"harvest_{hem}")
@@ -185,7 +201,8 @@ with form_col:
 if run:
     end = date(years[1], 12, 31)
     end = min(end, last_available_day())
-    start = date(years[0] - 1, 7, 1) if hem == "S" else date(years[0], 1, 1)
+    # Incluye el reposo invernal previo a la primera campaña (N: desde nov; S: desde may del año anterior).
+    start = date(years[0] - 1, 5, 1) if hem == "S" else date(years[0] - 1, 11, 1)
     start = max(start, date(FIRST_YEAR, 1, 1))
     try:
         with st.spinner("Consultando NASA POWER…"):
@@ -211,9 +228,11 @@ if res is None:
 # --------------------------------------------------------------- cálculos
 lat, lon, meta = res["lat"], res["lon"], res["meta"]
 hem = "N" if lat >= 0 else "S"
-daily, annual, monthly, norms, trend, cum = compute(
-    res["raw"], lat, meta["elevation"], base, frost, heat, cov, tuple(sorted(harvest)))
-annual = annual[annual["Campaña"].between(*res["years"])].reset_index(drop=True)
+daily, annual, monthly, norms, trend, cum, clim, by_campaign, frost_curve = compute(
+    res["raw"], lat, meta["elevation"], base, frost, heat, winter, bud_gdd, cov, tuple(sorted(harvest)),
+    tuple(res["years"]))
+se_h = SEASONS[hem]
+dz_label = f"{MONTHS_ES[se_h.dormancy[0] - 1]}–{MONTHS_ES[se_h.dormancy[-1] - 1]}"
 valid = annual.dropna(subset=["GDD Winkler (°C·día)"])
 if valid.empty:
     st.warning("No hay ninguna campaña con cobertura suficiente en el periodo elegido.")
@@ -254,17 +273,18 @@ cards = [
     kpi("Precipitación campaña", fmt(mean_of("Precipitación campaña (mm)"), 0, "<small>mm</small>"), None,
         f"en temporada {fmt(mean_of('Precipitación temporada (mm)'))} mm · ET0 {fmt(mean_of('ET0 temporada (mm)'))} mm"),
     kpi("Periodo libre de heladas", fmt(annual["Periodo libre de heladas (días)"].median(), 0, "<small>días</small>"), None,
-        f"helada en brotación: {fmt(100 * (annual['Heladas en brotación (días)'] > 0).mean())} % de campañas"),
+        f"helada tras brotación: {fmt(100 * (annual['Heladas tras brotación (días)'].dropna() > 0).mean())} % de campañas"),
     kpi("Días de calor", fmt(mean_of("Días de calor en temporada"), 1, "<small>días/temporada</small>"), None,
         f"Tmáx ≥ {fmt(heat, 0)} °C · máx. absoluta {fmt(annual['Tmax absoluta campaña (°C)'].max(), 1)} °C"),
 ]
 st.markdown(f'<div class="kpis">{"".join(cards)}</div>', unsafe_allow_html=True)
 
-tabs = st.tabs(["Resumen", "Índices", "Campaña en curso", "Clima mensual", "Agua",
-                "Riesgos", "Tendencias", "Comparar fincas", "Datos", "Metodología"])
+TAB_NAMES = ["Resumen", "Índices", "Campaña en curso", "Temperaturas", "Clima mensual", "Agua",
+             "Heladas y reposo", "Calor y lluvia", "Tendencias", "Comparar fincas", "Datos", "Metodología"]
+T = dict(zip(TAB_NAMES, st.tabs(TAB_NAMES)))
 
 # ------------------------------------------------------------------ resumen
-with tabs[0]:
+with T["Resumen"]:
     tr = trend.set_index("Indicador") if not trend.empty else pd.DataFrame()
     trend_txt = ""
     if "GST (°C)" in tr.index:
@@ -281,7 +301,10 @@ with tabs[0]:
         f"Las noches previas a vendimia son <b>{badge_of('Índice de frescor nocturno (°C)', COOL_NIGHT_CLASSES).split(' (')[0].lower()}</b> "
         f"y el balance de Riou indica un régimen <b>{badge_of('Índice de sequía (mm)', DRYNESS_CLASSES).split(' (')[0].lower()}</b>."
         f"{trend_txt} La última helada primaveral se produce de mediana el <b>{frost_s['Última helada primaveral (mediana)']}</b> "
-        f"(más tardía: {frost_s['Última helada primaveral (más tardía)']})."
+        f"(más tardía: {frost_s['Última helada primaveral (más tardía)']}), frente a una brotación estimada hacia el "
+        f"<b>{frost_s['Brotación estimada (mediana)']}</b>: hubo helada después de brotar en "
+        f"<b>{fmt(100 * (annual['Heladas tras brotación (días)'].dropna() > 0).mean())} %</b> de las campañas. "
+        f"En el reposo invernal ({dz_label}) se acumulan de media <b>{fmt(mean_of('Horas de frío (0–7,2 °C)'))} horas de frío</b>."
     )
     st.markdown(f'<div class="reading">{reading}</div>', unsafe_allow_html=True)
     c1, c2 = st.columns([1.5, 1], gap="large")
@@ -315,15 +338,18 @@ INDEX_META = {
     "BEDD (°C·día)": (None, "°C·día"),
     "Índice de frescor nocturno (°C)": (COOL_NIGHT_CLASSES, "°C"),
     "Índice de sequía (mm)": (DRYNESS_CLASSES, "mm"),
+    "Horas de frío (0–7,2 °C)": (None, "h"),
+    "Unidades de frío Utah": (None, "UF"),
 }
-with tabs[1]:
+with T["Índices"]:
     sel = st.segmented_control("Índice", list(INDEX_META), default="GDD Winkler (°C·día)", key="idx_sel")
     sel = sel or "GDD Winkler (°C·día)"
     classes, unit = INDEX_META[sel]
     st.plotly_chart(charts.index_series(annual, sel, classes, unit, trend_row=True), width="stretch")
     cols = ["Campaña", "Cobertura temporada (%)", "GDD Winkler (°C·día)", "Región Winkler", "Índice de Huglin",
             "Clase Huglin", "GST (°C)", "Clase GST", "BEDD (°C·día)", "Índice de frescor nocturno (°C)",
-            "Clase frescor nocturno", "Índice de sequía (mm)", "Clase sequía"]
+            "Clase frescor nocturno", "Índice de sequía (mm)", "Clase sequía", "Horas de frío (0–7,2 °C)",
+            "Unidades de frío Utah"]
     st.dataframe(annual[cols], width="stretch", hide_index=True, column_config={
         "Campaña": st.column_config.NumberColumn(format="%d"),
         "Cobertura temporada (%)": st.column_config.ProgressColumn(min_value=0, max_value=100, format="%.0f %%"),
@@ -331,7 +357,7 @@ with tabs[1]:
     })
 
 # ---------------------------------------------------------- campaña en curso
-with tabs[2]:
+with T["Campaña en curso"]:
     if cum.empty:
         st.info("Sin datos de temporada.")
     else:
@@ -353,6 +379,36 @@ with tabs[2]:
         st.caption("Las líneas grises son el resto de campañas; la banda dorada cubre del percentil 10 al 90 de las campañas completas. "
                    "Útil para anticipar el adelanto o retraso de la maduración respecto a lo habitual.")
 
+# ------------------------------------------------------------- temperaturas
+with T["Temperaturas"]:
+    with_data = sorted(int(c) for c in annual["Campaña"]
+                       if daily.reindex(ix.campaign_dates(int(c), hem))["T2M_MAX"].notna().any())
+    if not with_data:
+        st.info("Sin datos de temperatura en el periodo.")
+    else:
+        tc = st.selectbox("Campaña", with_data[::-1], index=0, key="temp_campaign")
+        dates = ix.campaign_dates(tc, hem)
+        st.plotly_chart(charts.temperature_year(daily, dates, clim, tc, frost, heat), width="stretch")
+        part = daily.reindex(dates)
+        normal = clim.loc[dates.day_of_year]
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Tmáx media", fmt(part["T2M_MAX"].mean(), 1, "°C"),
+                  f"{part['T2M_MAX'].mean() - normal['T2M_MAX'].mean():+.1f} °C vs normal".replace(".", ","))
+        m2.metric("Tmín media", fmt(part["T2M_MIN"].mean(), 1, "°C"),
+                  f"{part['T2M_MIN'].mean() - normal['T2M_MIN'].mean():+.1f} °C vs normal".replace(".", ","))
+        m3.metric(f"Días con Tmín ≤ {fmt(frost, 1)} °C", int((part["T2M_MIN"] <= frost).sum()))
+        m4.metric(f"Días con Tmáx ≥ {fmt(heat, 0)} °C", int((part["T2M_MAX"] >= heat).sum()))
+        if part["T2M_MAX"].isna().any():
+            st.caption(f"Campaña incompleta: {int(part['T2M_MAX'].notna().sum())} de {len(part)} días con datos.")
+    st.markdown("#### Temperaturas mensuales por campaña (los 12 meses)")
+    tsel_tab = st.segmented_control("Variable", list(TEMP_TABLES), default="Tmáx media mensual", key="temp_table") \
+        or "Tmáx media mensual"
+    st.dataframe(by_campaign[tsel_tab], width="stretch",
+                 column_config={c: st.column_config.NumberColumn(format="%.1f") for c in by_campaign[tsel_tab].columns})
+    st.caption("Normal punteada: media diaria del periodo elegido, suavizada con una ventana de 31 días. Los meses con menos "
+               "cobertura que la mínima quedan vacíos; la media anual solo se calcula con los 12 meses completos. "
+               + ("Hemisferio sur: la campaña va de julio a junio." if hem == "S" else ""))
+
 # ----------------------------------------------------------- clima mensual
 VAR_OPTS = {
     "T media (°C)": ("°C", charts.TEMP_SCALE, False), "T máx media (°C)": ("°C", charts.TEMP_SCALE, False),
@@ -360,7 +416,7 @@ VAR_OPTS = {
     "ET0 (mm)": ("%", charts.TEMP_SCALE, True), "GDD (°C·día)": ("°C·día", charts.TEMP_SCALE, False),
     "Radiación media (MJ/m²/día)": ("MJ/m²", charts.TEMP_SCALE, False), "HR media (%)": ("pp", charts.WET_SCALE, False),
 }
-with tabs[3]:
+with T["Clima mensual"]:
     var = st.selectbox("Variable", list(VAR_OPTS))
     u, scale, rel = VAR_OPTS[var]
     mat = ix.anomaly_matrix(monthly, var, relative=rel).loc[res["years"][0]:res["years"][1]]
@@ -378,7 +434,7 @@ with tabs[3]:
     st.caption("Anomalía = valor del mes − media del mismo mes en el periodo (en % para precipitación y ET0).")
 
 # -------------------------------------------------------------------- agua
-with tabs[4]:
+with T["Agua"]:
     c1, c2 = st.columns(2, gap="large")
     with c1:
         st.plotly_chart(charts.water_bars(annual), width="stretch")
@@ -394,30 +450,78 @@ with tabs[4]:
                "cobertura y fase). El índice de sequía de Riou estima la reserva hídrica del suelo al final de la maduración.")
 
 # ------------------------------------------------------------------ riesgos
-with tabs[5]:
+with T["Heladas y reposo"]:
+    st.markdown("#### Heladas de primavera y otoño")
+    fa = annual["Heladas tras brotación (días)"].dropna()
+    risk_dates = ix.frost_risk_dates(frost_curve)
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Brotación estimada (mediana)", frost_s["Brotación estimada (mediana)"])
+    m2.metric("Campañas con helada tras brotación", f"{fmt(100 * (fa > 0).mean())} %" if len(fa) else "—",
+              help="Al menos un día con Tmín ≤ umbral de helada después de la brotación estimada.")
+    m3.metric("Sin heladas primaverales (riesgo 10 %)", risk_dates.iloc[-1]["Sin heladas primaverales a partir del"],
+              help="Fecha a partir de la cual solo 1 de cada 10 campañas tuvo alguna helada posterior.")
+    m4.metric("Tmín más baja tras brotación", fmt(annual["Tmín mínima tras brotación (°C)"].min(), 1, "°C"))
+    c1, c2 = st.columns([1.4, 1], gap="large")
+    with c1:
+        st.plotly_chart(charts.frost_risk_chart(frost_curve), width="stretch")
+    with c2:
+        st.markdown("##### Fechas de riesgo")
+        st.dataframe(risk_dates, width="stretch", hide_index=True)
+        st.markdown("##### Fechas observadas")
+        st.dataframe(pd.Series(frost_s, name="Fecha"), width="stretch")
+    st.caption("Cuando la curva de brotación (verde) sube antes de que baje la de helada primaveral (índigo), hay campañas en "
+               "que heló con la vid ya brotada: ese solape es el riesgo de helada tardía.")
     c1, c2 = st.columns([1, 1], gap="large")
     with c1:
         st.plotly_chart(charts.frost_dots(annual), width="stretch")
     with c2:
-        for col, unit in [("Heladas en brotación (días)", "días"), ("Días de calor en temporada", "días"),
-                          ("Lluvia en vendimia (mm)", "mm"), ("Días favorables a mildiu (proxy)", "días")]:
+        st.plotly_chart(charts.small_bars(annual, "Heladas tras brotación (días)", "días"), width="stretch")
+        st.plotly_chart(charts.small_bars(annual, "Heladas en vendimia (días)", "días"), width="stretch")
+
+    st.divider()
+    st.markdown(f"#### Reposo invernal ({dz_label}, previo a cada vendimia)")
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Horas de frío (0–7,2 °C)", fmt(mean_of("Horas de frío (0–7,2 °C)")),
+              f"mín. {fmt(annual['Horas de frío (0–7,2 °C)'].min())}", delta_color="off")
+    m2.metric("Unidades de frío Utah", fmt(mean_of("Unidades de frío Utah")),
+              f"mín. {fmt(annual['Unidades de frío Utah'].min())}", delta_color="off")
+    m3.metric("Tmín absoluta en reposo", fmt(annual["Tmín absoluta reposo (°C)"].min(), 1, "°C"))
+    m4.metric(f"Campañas con Tmín ≤ {fmt(winter, 0)} °C",
+              f"{fmt(100 * (annual['Días de frío severo en reposo'].dropna() > 0).mean())} %")
+    dsel = st.segmented_control("Indicador", ix.DORMANCY_INDICES, default="Horas de frío (0–7,2 °C)", key="dz_sel") \
+        or "Horas de frío (0–7,2 °C)"
+    st.plotly_chart(charts.index_series(annual, dsel, None, "", trend_row=True), width="stretch")
+    st.dataframe(annual[["Campaña", *ix.DORMANCY_INDICES]], width="stretch", hide_index=True, column_config={
+        "Campaña": st.column_config.NumberColumn(format="%d"),
+        **{c: st.column_config.NumberColumn(format="%.1f") for c in ix.DORMANCY_INDICES}})
+    st.caption(f"El reposo ({dz_label}) se asigna a la vendimia siguiente "
+               f"({'p. ej. may–sep 2024 → campaña 2025' if hem == 'S' else 'p. ej. nov 2024–mar 2025 → campaña 2025'}). "
+               "Las horas y unidades de frío se estiman con una curva horaria sinusoidal a partir de Tmín/Tmáx diarias. "
+               "La vid necesita relativamente poco frío, pero en climas cálidos una acumulación escasa se asocia a brotación "
+               "lenta e irregular. Los reanálisis tienden a subestimar las heladas de fondo de valle.")
+
+with T["Calor y lluvia"]:
+    c1, c2 = st.columns([1, 1], gap="large")
+    with c1:
+        for col, unit in [("Días de calor en temporada", "días"), ("Días favorables a mildiu (proxy)", "días")]:
+            st.plotly_chart(charts.small_bars(annual, col, unit), width="stretch")
+    with c2:
+        for col, unit in [("Lluvia en vendimia (mm)", "mm"), ("Días de lluvia en vendimia (≥1 mm)", "días")]:
             st.plotly_chart(charts.small_bars(annual, col, unit), width="stretch")
     risk = pd.DataFrame({
-        "Indicador": ["Campañas con helada en brotación", "Campañas con ≥ 5 días de calor",
-                      "Lluvia media en vendimia", "Amplitud térmica media en vendimia", "Tmín absoluta del periodo"],
-        "Valor": [f"{fmt(100 * (annual['Heladas en brotación (días)'] > 0).mean())} %",
-                  f"{fmt(100 * (annual['Días de calor en temporada'] >= 5).mean())} %",
+        "Indicador": ["Campañas con ≥ 5 días de calor", "Lluvia media en vendimia", "Amplitud térmica media en vendimia",
+                      "Tmáx absoluta del periodo"],
+        "Valor": [f"{fmt(100 * (annual['Días de calor en temporada'] >= 5).mean())} %",
                   fmt(mean_of("Lluvia en vendimia (mm)"), 0, "mm"),
                   fmt(mean_of("Amplitud térmica en vendimia (°C)"), 1, "°C"),
-                  fmt(annual["Tmin absoluta campaña (°C)"].min(), 1, "°C")],
+                  fmt(annual["Tmax absoluta campaña (°C)"].max(), 1, "°C")],
     })
     st.dataframe(risk, width="stretch", hide_index=True)
-    st.caption(f"Brotación: {', '.join(MONTHS_ES[m-1] for m in SEASONS[hem].budbreak)}. Vendimia: "
-               f"{', '.join(MONTHS_ES[m-1] for m in sorted(harvest)) or '—'}. El proxy de mildiu cuenta días con Tmín ≥ 10 °C y lluvia ≥ 10 mm; "
-               "no sustituye a un modelo epidemiológico.")
+    st.caption(f"Vendimia: {', '.join(MONTHS_ES[m-1] for m in sorted(harvest)) or '—'}. El proxy de mildiu cuenta días con "
+               "Tmín ≥ 10 °C y lluvia ≥ 10 mm; no sustituye a un modelo epidemiológico.")
 
 # --------------------------------------------------------------- tendencias
-with tabs[6]:
+with T["Tendencias"]:
     if trend.empty:
         st.info("Se necesitan al menos 8 campañas válidas para estimar tendencias.")
     else:
@@ -438,7 +542,7 @@ with tabs[6]:
                    "las tendencias deben interpretarse con cautela.")
 
 # ---------------------------------------------------------------- comparar
-with tabs[7]:
+with T["Comparar fincas"]:
     if st.button(f"Guardar «{res['name']}» para comparar", type="primary", icon=":material/add:"):
         st.session_state.sites[res["name"]] = {"lat": lat, "lon": lon, "elevation": meta["elevation"],
                                                "annual": annual.copy(), "years": res["years"]}
@@ -449,13 +553,14 @@ with tabs[7]:
     if sites:
         cmp_cols = ["GDD Winkler (°C·día)", "Índice de Huglin", "GST (°C)", "Índice de frescor nocturno (°C)",
                     "Índice de sequía (mm)", "Precipitación campaña (mm)", "Periodo libre de heladas (días)",
-                    "Días de calor en temporada", "Lluvia en vendimia (mm)"]
+                    "Días de calor en temporada", "Lluvia en vendimia (mm)", "Heladas tras brotación (días)",
+                    "Horas de frío (0–7,2 °C)", "Tmín absoluta reposo (°C)"]
         rows = []
         for nm, s in sites.items():
             a = s["annual"]
             r = {"Finca": nm, "Lat": s["lat"], "Lon": s["lon"], "Altitud (m)": s["elevation"],
                  "Periodo": f"{s['years'][0]}–{s['years'][1]}"}
-            r.update({c: a[c].mean() for c in cmp_cols})
+            r.update({c: a[c].mean() if c in a else np.nan for c in cmp_cols})
             r["Región Winkler"] = ix.classify(r["GDD Winkler (°C·día)"], WINKLER_CLASSES)
             r["Clase GST"] = ix.classify(r["GST (°C)"], GST_CLASSES)
             rows.append(r)
@@ -469,15 +574,16 @@ with tabs[7]:
                 st.warning("Las fincas se analizaron con periodos distintos; para comparar, usa el mismo periodo.")
 
 # -------------------------------------------------------------------- datos
-with tabs[8]:
-    site = {"name": res["name"], "lat": lat, "lon": lon, "elevation": meta["elevation"],
+with T["Datos"]:
+    site ={"name": res["name"], "lat": lat, "lon": lon, "elevation": meta["elevation"],
             "period": f"{res['years'][0]}–{res['years'][1]}", "sources": meta["sources"], "api_version": meta["api_version"]}
     settings_rows = [("Temperatura base GDD (°C)", base), ("Umbral helada (°C)", frost), ("Umbral calor (°C)", heat),
+                     ("Umbral frío invernal severo (°C)", winter), ("GDD para brotación estimada", bud_gdd),
                      ("Meses de vendimia", ", ".join(MONTHS_ES[m - 1] for m in sorted(harvest))),
                      ("Cobertura mínima", cov), ("Hemisferio", SEASONS[hem].label)]
     slug = re.sub(r"[^a-z0-9]+", "_", res["name"].lower()).strip("_") or "finca"
     c1, c2, c3 = st.columns(3)
-    c1.download_button("Excel completo", icon=":material/table_view:", data=excel_report(site, settings_rows, annual, trend, monthly, norms, daily),
+    c1.download_button("Excel completo", icon=":material/table_view:", data=excel_report(site, settings_rows, annual, trend, monthly, norms, daily, by_campaign),
                        file_name=f"agroclima_{slug}_{res['years'][0]}_{res['years'][1]}.xlsx", type="primary",
                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", width="stretch")
     c2.download_button("Índices por campaña (CSV)", icon=":material/download:", data=annual.to_csv(index=False).encode("utf-8-sig"),
@@ -496,7 +602,7 @@ with tabs[8]:
                f"Último dato disponible: {daily.dropna(subset=['T2M']).index.max():%d/%m/%Y}. Fuentes: {meta['sources']}.")
 
 # -------------------------------------------------------------- metodología
-with tabs[9]:
+with T["Metodología"]:
     st.markdown(f"""
 #### Datos
 - **NASA POWER Daily API** (comunidad AG), resolución nativa: meteorología **MERRA-2** (~0,5° × 0,625°, ≈ 50 km) y radiación **CERES SYN1deg** (~1°).
@@ -514,6 +620,19 @@ with tabs[9]:
 | Frescor nocturno (CI) | Tmín media del mes previo a vendimia | {MONTHS_ES[SEASONS[hem].cool_night-1]} |
 | Sequía (DI, Riou) | W = W₀ + P − Tv − Es, W₀ = 200 mm | {MONTHS_ES[SEASONS[hem].huglin[0]-1]}–{MONTHS_ES[SEASONS[hem].huglin[-1]-1]} |
 | ET0 | FAO-56 Penman-Monteith (respaldo Hargreaves-Samani) | diario |
+| Tmáx / Tmín mensuales | Media mensual de Tmáx y Tmín diarias | los 12 meses de la campaña |
+| Reposo invernal | Tmáx/Tmín medias, Tmín absoluta, días ≤ {fmt(frost,1)} °C y ≤ {fmt(winter,1)} °C, lluvia | {dz_label} previo a la vendimia |
+| Horas de frío | Horas entre 0 y 7,2 °C (curva horaria sinusoidal desde Tmín/Tmáx) | {dz_label} |
+| Unidades Utah | Richardson et al. (1974), misma curva horaria | {dz_label} |
+| Brotación estimada | 1.er día con Σ max(Tmed − 10, 0) ≥ {fmt(bud_gdd,0)} desde el {'1 jul' if hem == 'S' else '1 ene'} | {MONTHS_ES[se_h.spring[0]-1]}–{MONTHS_ES[se_h.spring[-1]-1]} |
+| Heladas tras brotación | Días con Tmín ≤ {fmt(frost,1)} °C desde la brotación estimada | hasta {MONTHS_ES[se_h.spring[-1]-1]} |
+| Riesgo de helada | % de campañas con helada primaveral posterior a cada fecha (u otoñal anterior) | — |
+
+**Qué meses usa cada indicador.** Winkler, GST, BEDD, días de calor y mildiu usan la temporada
+({MONTHS_ES[se_h.winkler[0]-1]}–{MONTHS_ES[se_h.winkler[-1]-1]}); Huglin y Riou,
+{MONTHS_ES[se_h.huglin[0]-1]}–{MONTHS_ES[se_h.huglin[-1]-1]}: son sus definiciones y las clases están calibradas para
+esos periodos. Las temperaturas mensuales, las fechas de helada, las Tmín/Tmáx absolutas y la lluvia de campaña usan los
+12 meses; el reposo, {dz_label}.
 
 #### Clases
 - **Winkler** (Jones et al., 2010): < 850 demasiado fría · Ia 850–1111 · Ib 1111–1389 · II 1389–1667 · III 1667–1944 · IV 1944–2222 · V 2222–2700 · > 2700 demasiado cálida.
@@ -532,6 +651,7 @@ Pendiente MCO y estimador de Theil-Sen expresados por década; significación me
 - Jones, G.V. (2006). Climate and terroir: impacts of climate variability and change on wine. *Geoscience Canada*.
 - Jones, G.V. et al. (2010). Spatial analysis of climate in winegrape growing regions in the western United States. *Am. J. Enol. Vitic.* 61.
 - Allen, R.G. et al. (1998). *Crop evapotranspiration*. FAO Irrigation and Drainage Paper 56.
+- Richardson, E.A. et al. (1974). A model for estimating the completion of rest for 'Redhaven' and 'Elberta' peach trees. *HortScience* 9.
 - Riou, C. et al. (1994). *Le déterminisme climatique de la maturation du raisin*. Comisión Europea.
 
 > Los datos de reanálisis no sustituyen a una estación meteorológica local. Antes de decisiones de inversión, contrastar con registros in situ.

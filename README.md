@@ -12,8 +12,12 @@ del mundo y calcula los índices bioclimáticos que usa un especialista en vitic
 - **Ambos hemisferios**: en el hemisferio sur la campaña se nombra por el año de vendimia (oct–abr).
 - **Campaña en curso**: GDD acumulados frente a la mediana y la banda P10–P90 histórica.
 - **Clima mensual**: climograma, mapa de calor de anomalías y variabilidad interanual por mes.
-- **Riesgos**: fechas de última/primera helada, heladas en brotación, días de calor, lluvia en vendimia y
-  un proxy de presión de mildiu.
+- **Temperaturas**: Tmáx/Tmín diarias de cualquier campaña frente a la normal, y tablas de Tmáx, Tmín y T media
+  mensuales por campaña (los 12 meses), también en el Excel.
+- **Heladas y reposo**: brotación estimada por GDD, heladas tras brotación, curva de riesgo de helada por fecha
+  (fechas con riesgo 50/20/10 %), heladas en vendimia, y reposo invernal (N: nov–mar; S: may–sep) asignado a la
+  vendimia siguiente: Tmáx/Tmín medias, Tmín absoluta, días de helada y de frío severo, horas de frío y unidades Utah.
+- **Calor y lluvia**: días de calor, lluvia en vendimia y un proxy de presión de mildiu.
 - **Tendencias**: pendiente MCO y de Sen por década con test de Mann-Kendall.
 - **Comparación de fincas** guardadas en la sesión.
 - **Exportación**: Excel con metadatos, metodología, índices, tendencias, normales, serie mensual y diaria; CSV.
